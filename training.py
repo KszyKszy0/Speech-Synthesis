@@ -6,7 +6,6 @@ SEED = 42
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 
-import torchaudio
 from pathlib import Path
 import speech_dataset
 from torch.nn.utils.rnn import pad_sequence
@@ -17,7 +16,6 @@ import HP
 import os
 from torch.utils.tensorboard import SummaryWriter
 import torch.nn.functional as F
-import math
 
 def collate_fn(batch):
     mel_list, text_list = list(zip(*batch))
@@ -56,10 +54,14 @@ def collate_fn(batch):
     # (batch_size, max_text_length), (batch_size, max_text_length), (batch_size, max_mel_length, n_mels), (batch_size, max_mel_length), (batch_size)
     return padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor
 
+def ungroup(x, r, mel_channels):
+    batch, seq_len, _ = x.shape
+    return x.reshape(batch, seq_len * r, mel_channels)
+
 def get_model_number(file):
     return file[-7:-4]
 
-def load_model():
+def load_model(model_num = None):
     global epoch_start
     global model
     global global_step
@@ -72,7 +74,11 @@ def load_model():
         
     files_list.sort(key=get_model_number, reverse=True)
 
-    checkpoint_path = f'{MODEL_SAVE_PATH}/{files_list[0]}'
+    if model_num is None:
+        checkpoint_path = f'{MODEL_SAVE_PATH}/{files_list[0]}'
+    else:
+        checkpoint_path = f'{MODEL_SAVE_PATH}/model_{model_num}.pth'
+
     checkpoint = torch.load(checkpoint_path)
 
     model.load_state_dict(checkpoint['model'])
@@ -99,6 +105,7 @@ dataloader = DataLoader(dataset, HP.BATCH_SIZE, True, num_workers=HP.NUM_WORKERS
 
 # MODEL INITIALIZATION
 model = speech_model.SpeechSynthesisModel(
+    r=HP.REDUCE_FACTOR,
     embedding_size=HP.EMBEDDING_SIZE,
     mlp_hidden_size=HP.MLP_HIDDEN_SIZE,
     dropout_rate=HP.DROPOUT_RATE,
@@ -151,11 +158,14 @@ def regression_loss(y_first, y_second, target, valid_mask):
     l1_second = torch.abs(target - y_second)
     l2_second = (target - y_second) ** 2
 
-    loss = (masked_mean(l1_first, valid_mask)
-          + masked_mean(l2_first, valid_mask)
-          + masked_mean(l1_second, valid_mask)
-          + masked_mean(l2_second, valid_mask))
-    return loss
+    l1_first_loss = masked_mean(l1_first, valid_mask)
+    l2_first_loss = masked_mean(l2_first, valid_mask)
+    l1_second_loss = masked_mean(l1_second, valid_mask)
+    l2_second_loss = masked_mean(l2_second, valid_mask)
+
+    loss = l1_first_loss + l1_second_loss + l2_first_loss + l2_second_loss
+
+    return loss, l1_first_loss, l1_second_loss, l2_first_loss, l2_second_loss
 
 def kl_divergence_loss(mu, sigma, log_var, target, valid_mask):
     d = mu.shape[-1]  # mel_size
@@ -187,7 +197,10 @@ def stop_loss(stop_logits, stop_target, valid_mask, pos_weight=100.0):
 
 # Training
 for epoch in range(epoch_start, HP.EPOCHS):
-    epoch_losses = {"Total": 0.0, "Regression": 0.0, "KL": 0.0, "Flux": 0.0, "Stop": 0.0}
+    epoch_losses = {
+        "Total": 0.0, "Regression": 0.0, "KL": 0.0, "Flux": 0.0, "Stop": 0.0,
+        "L1_Y1": 0.0, "L2_Y1": 0.0, "L1_Y2": 0.0, "L2_Y2": 0.0
+    }
 
     for i, (padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor) in enumerate(dataloader):
 
@@ -201,38 +214,63 @@ for epoch in range(epoch_start, HP.EPOCHS):
         input_seq = padded_mels
         target_seq = padded_mels
 
+        text_len = padded_text.shape[1]
+        max_mel_len = padded_mels.shape[1]
+
         with torch.autocast(
             device_type="cuda",
             dtype=torch.bfloat16,
         ):
 
-            (y_first, y_second, stop_prediction, mu, log_var, sigma) = model(padded_text, pad_text_mask, input_seq, pad_mel_mask)
+            (y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount) = model(padded_text, pad_text_mask, input_seq, pad_mel_mask)
+
+            # SLICE AUDIO PORTION IN GROUP SPACE FIRST
+            y_first_audio  = y_first[:, text_len:, :]
+            y_second_audio = y_second[:, text_len:, :]
+            mu_audio       = mu[:, text_len:, :]
+            log_var_audio  = log_var[:, text_len:, :]
+            sigma_audio    = sigma[:, text_len:, :]
+            stop_pred_audio = stop_prediction[:, text_len:, :]  # Shape: (batch, N_g, 1)
+
+            # 2. UNGROUP ONLY AUDIO PREDICTIONS
+            if HP.REDUCE_FACTOR > 1:
+                y_first_flat  = ungroup(y_first_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+                y_second_flat = ungroup(y_second_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+                mu_flat       = ungroup(mu_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+                log_var_flat  = ungroup(log_var_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+                sigma_flat    = ungroup(sigma_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+            else:
+                y_first_flat, y_second_flat = y_first_audio, y_second_audio
+                mu_flat, log_var_flat, sigma_flat = mu_audio, log_var_audio, sigma_audio
 
             # There is one additional frame at the end - the frame that was generated alongside stop, we need to omit it.
-            text_len = padded_text.shape[1]
+            # SLICE EXACTLY TO TARGET MEL LENGTH
+            y_first_out  = y_first_flat[:, :max_mel_len, :]
+            y_second_out = y_second_flat[:, :max_mel_len, :]
+            mu_out       = mu_flat[:, :max_mel_len, :]
+            log_var_out  = log_var_flat[:, :max_mel_len, :]
+            sigma_out    = sigma_flat[:, :max_mel_len, :]
 
-            y_first  = y_first[:, text_len:-1, :]
-            y_second = y_second[:, text_len:-1, :]
-            mu       = mu[:, text_len:-1, :]
-            log_var  = log_var[:, text_len:-1, :]
-            sigma    = sigma[:, text_len:-1, :]
+            # Stop prediction gets full slice from text_len (which is 1st audio mel) to the last one that is the 'stop' frame.
+            # 4. COMPUTE GROUP-LEVEL STOP TARGETS
+            batch_size, N_g, _ = stop_pred_audio.shape
+            # Ceil((T + 1) / r) - 1
+            stop_group_indices = torch.ceil((true_lengths + 1) / HP.REDUCE_FACTOR).long() - 1
+            stop_group_indices = torch.clamp(stop_group_indices, max=N_g - 1)
 
-            stop_prediction = stop_prediction[:, text_len:, :]
-            batch_size, stop_len, _ = stop_prediction.shape
-            stop_target = torch.zeros(batch_size, stop_len, device=device)
-            stop_target[torch.arange(batch_size, device=device), true_lengths] = 1.0
-            stop_target = stop_target.unsqueeze(-1)  # (batch, T+1, 1)
+            stop_target = torch.zeros(batch_size, N_g, 1, device=device)
+            stop_target[torch.arange(batch_size, device=device), stop_group_indices, 0] = 1.0
+
+            positions = torch.arange(N_g, device=device).unsqueeze(0)
+            stop_valid_mask = positions <= stop_group_indices.unsqueeze(1)
 
             valid_mask = ~pad_mel_mask
 
-            stop_len = stop_prediction.shape[1]
-            positions = torch.arange(stop_len, device=device).unsqueeze(0)
-            stop_valid_mask = positions <= true_lengths.unsqueeze(1)
-
-            reg_loss  = regression_loss(y_first, y_second, target_seq, valid_mask)
-            kl_loss   = kl_divergence_loss(mu, sigma, log_var, target_seq, valid_mask)
-            flx_loss  = flux_loss(mu, target_seq, valid_mask)
-            stp_loss = stop_loss(stop_prediction, stop_target, stop_valid_mask)
+            # Use y_first_out, y_second_out, mu_out, sigma_out, log_var_out, stop_pred_audio
+            reg_loss, l1_1, l2_1, l1_2, l2_2 = regression_loss(y_first_out, y_second_out, target_seq, valid_mask)
+            kl_loss   = kl_divergence_loss(mu_out, sigma_out, log_var_out, target_seq, valid_mask)
+            flx_loss  = flux_loss(mu_out, target_seq, valid_mask)
+            stp_loss  = stop_loss(stop_pred_audio, stop_target, stop_valid_mask)
 
             lambda_kl   = 0.1   # per paper A.3, after warmup
             beta_flux   = 0.5   # per paper A.3
@@ -247,11 +285,11 @@ for epoch in range(epoch_start, HP.EPOCHS):
         scheduler.step()
         global_step += 1
 
-        batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss}
+        batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss, "L1_Y1": l1_1, "L2_Y1": l2_1, "L1_Y2": l1_2, "L2_Y2": l2_2}
         for name, value in batch_losses.items():
             epoch_losses[name] += value.item()
 
-        print(f'Epoch: {epoch}, Batch: {i}/{len(dataloader)}, Step: {global_step}, Loss: {total_loss}')
+        print(f'Epoch: {epoch}, Batch: {i + 1}/{len(dataloader)}, Step: {global_step}, Loss: {total_loss}')
 
 
     for name, value in epoch_losses.items():

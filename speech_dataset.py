@@ -16,7 +16,13 @@ class SpeechDataset(Dataset):
         assert self.eos_id is not None
 
         self.data = pd.read_csv(f'{self.data_path}/metadata.csv', sep="|", header=None, names=["filename", "text", "text_normalized"], quoting=csv.QUOTE_NONE)
-        self.mel_transform = torchaudio.transforms.MelSpectrogram(samplerate, n_fft, win_length, hop_length, n_mels=mel_number)
+
+        self.mel_transform = torchaudio.transforms.MelSpectrogram(
+            sample_rate=samplerate, n_fft=n_fft, win_length=win_length,
+            hop_length=hop_length, f_min=0, f_max=8000, n_mels=mel_number,
+            power=1.0,            # magnitude, not power
+            norm='slaney', mel_scale='slaney',
+            center=False)
 
     def __len__(self):
         return len(self.data)
