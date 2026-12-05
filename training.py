@@ -6,7 +6,6 @@ SEED = 42
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 
-from pathlib import Path
 import speech_dataset
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
@@ -67,7 +66,7 @@ def load_model(model_num = None):
     global global_step
     global scheduler
 
-    files_list = os.listdir(MODEL_SAVE_PATH)
+    files_list = os.listdir(HP.MODEL_SAVE_PATH)
     if len(files_list) == 0:
         warnings.warn("No saved models found, starting training proccess from scratch.", UserWarning)
         return
@@ -75,9 +74,9 @@ def load_model(model_num = None):
     files_list.sort(key=get_model_number, reverse=True)
 
     if model_num is None:
-        checkpoint_path = f'{MODEL_SAVE_PATH}/{files_list[0]}'
+        checkpoint_path = f'{HP.MODEL_SAVE_PATH}/{files_list[0]}'
     else:
-        checkpoint_path = f'{MODEL_SAVE_PATH}/model_{model_num}.pth'
+        checkpoint_path = f'{HP.MODEL_SAVE_PATH}/model_{model_num}.pth'
 
     checkpoint = torch.load(checkpoint_path)
 
@@ -89,18 +88,11 @@ def load_model(model_num = None):
     print(f"Loaded model {checkpoint_path}")
 
 
-# DIR SETUP
-# Absolute path to the directory containing this script
-SCRIPT_DIR = Path(__file__).resolve().parent
-# Now build all data paths from that, regardless of where you run from
-DATA_DIR = SCRIPT_DIR / "data/LJSpeech-1.1"
-MODEL_SAVE_PATH = f'{SCRIPT_DIR}/{HP.SAVEPATH}'
-
 # DEVICE 
 device = 'cuda' if HP.DEVICE == 'cuda' else 'cpu'
 
 # DATASET / DATALOADER SETUP
-dataset = speech_dataset.SpeechDataset(f'{DATA_DIR}', f'{SCRIPT_DIR}/bpe_tokenizer.json')
+dataset = speech_dataset.SpeechDataset(f'{HP.DATA_DIR}')
 dataloader = DataLoader(dataset, HP.BATCH_SIZE, True, num_workers=HP.NUM_WORKERS, collate_fn=collate_fn)
 
 # MODEL INITIALIZATION
@@ -133,8 +125,8 @@ scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 epoch_start = 1
 global_step = 0
 
-if not os.path.exists(MODEL_SAVE_PATH):
-    os.makedirs(MODEL_SAVE_PATH)
+if not os.path.exists(HP.MODEL_SAVE_PATH):
+    os.makedirs(HP.MODEL_SAVE_PATH)
 
 if HP.LOAD:
     load_model()
@@ -302,4 +294,4 @@ for epoch in range(epoch_start, HP.EPOCHS):
         "optimizer": optimizer.state_dict(),
         'global_step': global_step,
         'scheduler': scheduler.state_dict(),
-    }, f'{MODEL_SAVE_PATH}/model_{epoch:03d}.pth')
+    }, f'{HP.MODEL_SAVE_PATH}/model_{epoch:03d}.pth')

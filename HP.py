@@ -1,3 +1,5 @@
+from pathlib import Path
+
 DATASET_SIZE = 13_100
 BATCH_SIZE = 30
 NUM_WORKERS = 12
@@ -25,3 +27,10 @@ MODEL_NAME_TEMPLATE = f"R_{REDUCE_FACTOR}_EMB_{EMBEDDING_SIZE}_MLP_{MLP_HIDDEN_S
 SPECIAL_NAME = None
 MODEL_NAME = MODEL_NAME_TEMPLATE if SPECIAL_NAME is None else SPECIAL_NAME
 SAVEPATH = f"models/{MODEL_NAME}"
+
+# DIR SETUP
+# Absolute path to the directory containing this script
+SCRIPT_DIR = Path(__file__).resolve().parent
+# Now build all data paths from that, regardless of where you run from
+DATA_DIR = SCRIPT_DIR / "data/LJSpeech-1.1"
+MODEL_SAVE_PATH = f'{SCRIPT_DIR}/{SAVEPATH}'
