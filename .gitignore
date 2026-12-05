@@ -5,3 +5,8 @@ bpe_tokenizer.json
 tokenizer_data.txt
 runs
 pretrained_models
+*.pdf
+diag_out
+wav
+hifigan
+ground_truth_test.wav
