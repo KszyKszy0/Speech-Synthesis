@@ -1,11 +1,22 @@
 import torch
 import torch.nn as nn
 import numpy as np
+import HP
 
 class SpeechSynthesisModel(torch.nn.Module):
-    def __init__(self, r=2, vocab_size=1000, max_seq_len=5000, embedding_size=256, mlp_hidden_size=80, dropout_rate = 0.5, 
-                 attention_heads = 4, transformer_hidden = 1024, transformer_dropout = 0.1, transformer_layers = 4, 
-                 mlp_lsm_hidden_size = 160, conv_size = 256, conv_dropout_rate = 0.5, mel_size = 80):
+    def __init__(self, vocab_size=1000, max_seq_len=5000, 
+        r=HP.REDUCE_FACTOR,
+        embedding_size=HP.EMBEDDING_SIZE,
+        mlp_hidden_size=HP.MLP_HIDDEN_SIZE,
+        dropout_rate=HP.DROPOUT_RATE,
+        attention_heads=HP.ATTENTION_HEADS,
+        transformer_hidden=HP.TRANSFORMER_HIDDEN,
+        transformer_dropout=HP.TRANSFORMER_DROPOUT,
+        transformer_layers=HP.TRANSFORMER_LAYERS,
+        mlp_lsm_hidden_size=HP.MLP_LSM_HIDDEN_SIZE,
+        conv_size=HP.CONV_SIZE,
+        conv_dropout_rate=HP.CONV_DROPOUT_RATE,
+        mel_size=HP.MEL_SIZE):
         
         super().__init__()
 
@@ -168,7 +179,7 @@ class SpeechSynthesisModel(torch.nn.Module):
         return y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount
 
     @torch.no_grad()
-    def infer(self, padded_text, prompt_mels, max_len=2000, stop_threshold=0.5):
+    def infer(self, padded_text, prompt_mels, max_len=2000, stop_threshold=0.5, teacher_mels=None, use_mean=False, log=None):
         device = padded_text.device
         batch, text_len = padded_text.shape
         r = self.r
@@ -187,6 +198,9 @@ class SpeechSynthesisModel(torch.nn.Module):
             generated_mels = torch.cat([generated_mels, pad], dim=1)
 
         output_groups = []  # accumulate GROUPED (1,1,r*mel_channels) predictions
+
+        if teacher_mels is not None:
+            max_len = teacher_mels.size(1) // r
 
         for step in range(max_len):
             mel_len = generated_mels.size(1)
@@ -224,13 +238,20 @@ class SpeechSynthesisModel(torch.nn.Module):
             next_group = self.mlp_lsm_3(lsm_data) + z_t   # (1, 1, r*mel_channels) -- STAYS grouped
 
             stop_prob = torch.sigmoid(stop_logit)
-            if stop_prob.item() > stop_threshold and step > 3:
-                break
+            if log is not None:
+                log["sigma"].append(sigma.mean().item())    # amount of randomness
+                log["stop"].append(stop_prob.item())        # wants to stop?
+                log["change"].append((next_group - grouped[:, -1:]).abs().mean().item())  # output vs. last input
 
-            # feed back RAW frames (ungroup just for the buffer), but SAVE grouped form for postnet
-            next_group_raw = next_group.reshape(batch, r, mel_channels)
-            generated_mels = torch.cat([generated_mels, next_group_raw], dim=1)
-            output_groups.append(next_group)  # keep grouped, (1,1,r*mel_channels)
+            if teacher_mels is None:
+                if stop_prob.item() > stop_threshold and step > 3:
+                    break
+                feed = next_group.reshape(batch, r, mel_channels)   # its own output
+            else:
+                feed = teacher_mels[:, step*r:(step+1)*r]           # the real frames
+
+            generated_mels = torch.cat([generated_mels, feed], dim=1)
+            output_groups.append(next_group)
 
         y_first_grouped = torch.cat(output_groups, dim=1)  # (1, T'_generated, r*mel_channels)
 

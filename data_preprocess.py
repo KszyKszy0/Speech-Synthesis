@@ -9,18 +9,23 @@ import os
 import HP
 
 def prepare_mel_spectogram(filename):
-        audio, samplerate = sf.read(filename, always_2d=True, dtype='float32')
-        # Audio shape is (frames, channels) so we need to transpose to (channels, frames) for mel transform
-        audio = torch.from_numpy(audio).transpose(0, 1)
+    # torchaudio.load returns float32 audio as (channels, frames), so no transpose is needed
+    audio, samplerate = torchaudio.load(filename)
 
-        # This requires (**channels**, frames)
-        audio_mel_spectogram = mel_transform(audio)
+    # Resample to 16 kHz
+    if samplerate != HP.SAMPLE_RATE:
+        audio = torchaudio.functional.resample(
+            audio, orig_freq=samplerate, new_freq=HP.SAMPLE_RATE
+        )
 
-        # Convert to log scale
-        audio_mel_spectogram = torch.log10(torch.clamp(audio_mel_spectogram, min=1e-5))
+    # This requires (channels, frames)
+    audio_mel_spectogram = mel_transform(audio)
 
-        # This returns (channels, n_mels, time)
-        return audio_mel_spectogram
+    # Convert to log scale
+    audio_mel_spectogram = torch.log10(torch.clamp(audio_mel_spectogram, min=1e-5))
+
+    # This returns (channels, n_mels, time)
+    return audio_mel_spectogram
 
 def text_transform( text):
     ids = tokenizer.encode(text).ids
@@ -29,12 +34,12 @@ def text_transform( text):
 
 data_path = HP.DATA_DIR
 tokenizer_path = f'{HP.SCRIPT_DIR}/bpe_tokenizer.json'
-preprocess_path = f"{data_path}/preprocessed"
-samplerate = 22050
-n_fft = 1024
-win_length=1024
-hop_length=256
-mel_number = 80
+preprocess_path = f"{data_path}/preprocessed/{HP.PREPROCESS_DATA_FOLDER}"
+samplerate = HP.SAMPLE_RATE
+n_fft = HP.N_FFT
+win_length= HP.WIN_LENGTH
+hop_length= HP.HOP_LENGTH
+mel_number = HP.MEL_SIZE
 tokenizer = Tokenizer.from_file(tokenizer_path)
 eos_id = tokenizer.token_to_id(special_tokens.EOS_TOKEN)
 assert eos_id is not None
