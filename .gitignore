@@ -10,3 +10,5 @@ diag_out
 wav
 hifigan
 ground_truth_test.wav
+inspect
+mel_tests
