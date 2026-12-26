@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import HP
+import custom_modules as cm
 
 class SpeechSynthesisModel(torch.nn.Module):
     def __init__(self, vocab_size=1000, max_seq_len=5000, 
@@ -38,8 +39,13 @@ class SpeechSynthesisModel(torch.nn.Module):
         # Transpose (1,2) because linear and torchaudio swap the order 
 
         # Encoder
-        self.encoder = nn.TransformerEncoderLayer(embedding_size, attention_heads, transformer_hidden, transformer_dropout, batch_first=True)
-        self.transformer = nn.TransformerEncoder(self.encoder, num_layers=transformer_layers)
+        self.transformer = cm.CustomTransformer(
+            embedding_size=embedding_size,
+            attention_heads=attention_heads,
+            transformer_hidden=transformer_hidden,
+            transformer_dropout=transformer_dropout,
+            transformer_layers=transformer_layers
+        )
 
         self.linear_post_transformer = nn.Linear(embedding_size, r * 2 * mel_size)
         self.linear_stop_prediction = nn.Linear(embedding_size, 1)
@@ -132,7 +138,7 @@ class SpeechSynthesisModel(torch.nn.Module):
         casual_mask = torch.triu(torch.ones(total_len, total_len, device=padded_text.device, dtype=torch.bool), diagonal=1)
         casual_mask[:text_len, :text_len] = False
 
-        transformer_output = self.transformer(transformer_input, src_key_padding_mask=padding_mask_combined, mask=casual_mask)
+        transformer_output, attention = self.transformer(transformer_input, src_key_padding_mask=padding_mask_combined, src_mask=casual_mask)
 
         mu, log_var = torch.chunk(self.linear_post_transformer(transformer_output), chunks=2, dim=-1)
         stop_prediction = self.linear_stop_prediction(transformer_output)
@@ -147,36 +153,28 @@ class SpeechSynthesisModel(torch.nn.Module):
         lsm_data = self.relu_lsm2(lsm_data)
         y_first = self.mlp_lsm_3(lsm_data) + z_t
 
-        transposed_conv_input = torch.transpose(y_first, 1, 2)
-        conv_output = self.conv1d_1(transposed_conv_input)
-        conv_output = self.bn_conv_1(conv_output)
-        conv_output = self.relu_conv_1(conv_output)
-        conv_output = self.conv1d_2(conv_output)
+        y_first_audio = y_first[:, text_len:-1]
+
+        valid = (~padding_mask_combined[:, text_len + 1:]).unsqueeze(1).float()
+
+        transposed_conv_input = torch.transpose(y_first_audio, 1, 2) * valid
+        conv_output = self.conv1d_1(transposed_conv_input) * valid
+        conv_output = self.bn_conv_1(conv_output) 
+        conv_output = self.relu_conv_1(conv_output) 
+        conv_output = self.conv1d_2(conv_output) * valid
         conv_output = self.bn_conv_2(conv_output)
         conv_output = self.relu_conv_2(conv_output)
-        conv_output = self.conv1d_3(conv_output)
+        conv_output = self.conv1d_3(conv_output) * valid
         conv_output = self.bn_conv_3(conv_output)
         conv_output = self.relu_conv_3(conv_output)
-        conv_output = self.conv1d_4(conv_output)
+        conv_output = self.conv1d_4(conv_output) * valid
         conv_output = self.bn_conv_4(conv_output)
         conv_output = self.relu_conv_4(conv_output)
-        conv_output = self.conv1d_5(conv_output)
-        post_net_residual = torch.transpose(conv_output, 1, 2)
-        y_second = y_first + post_net_residual
+        conv_output = self.conv1d_5(conv_output) * valid
+        post_net_residual = torch.transpose(conv_output * valid, 1, 2)
+        y_second = y_first_audio + post_net_residual
 
-        '''
-            OUTPUT SHAPE:
-            y_first:  (batch, text_len + ceil((T+1)/r), r * mel_size)
-            y_second: (batch, text_len + ceil((T+1)/r), r * mel_size)
-            
-            stop_prediction: (batch, text_len + ceil((T+1)/r), 1)
-
-            mu:      (batch, text_len + ceil((T+1)/r), r * mel_size)
-            log_var: (batch, text_len + ceil((T+1)/r), r * mel_size)
-            sigma:   (batch, text_len + ceil((T+1)/r), r * mel_size)
-            pad_amount: Number of padded-to-r mel spectograms
-        '''
-        return y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount
+        return y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount, attention
 
     @torch.no_grad()
     def infer(self, padded_text, prompt_mels, max_len=2000, stop_threshold=0.5, teacher_mels=None, use_mean=False, log=None):
@@ -188,14 +186,9 @@ class SpeechSynthesisModel(torch.nn.Module):
         text_preprocess = self.embed_layer(padded_text)
         text_preprocess = text_preprocess + self.positional_encoding_lookup[:, :text_len, :]
 
-        batch_bos = self.bos_frame.expand(batch, -1, -1)
-        generated_mels = torch.cat([batch_bos, prompt_mels], dim=1)  # raw frames, (1, T, mel_channels)
-
-        init_len = generated_mels.size(1)
-        pad_amount = (-init_len) % r
-        if pad_amount > 0:
-            pad = torch.zeros(batch, pad_amount, mel_channels, device=device)
-            generated_mels = torch.cat([generated_mels, pad], dim=1)
+        bos = self.bos_frame.expand(batch, r, -1)                         # (B, r, mel): one BOS group
+        prompt_mels = prompt_mels[:, : (prompt_mels.size(1) // r) * r]    # whole groups only
+        generated_mels = torch.cat([bos, prompt_mels], dim=1)             # length is always a multiple of r
 
         output_groups = []  # accumulate GROUPED (1,1,r*mel_channels) predictions
 
@@ -222,14 +215,14 @@ class SpeechSynthesisModel(torch.nn.Module):
             causal_mask = torch.triu(torch.ones(total_len, total_len, device=device, dtype=torch.bool), diagonal=1)
             causal_mask[:text_len, :text_len] = False
 
-            transformer_output = self.transformer(transformer_input, mask=causal_mask)
+            transformer_output, attentions = self.transformer(transformer_input, src_mask=causal_mask)
             last_hidden = transformer_output[:, -1:, :]
 
             mu, log_var = torch.chunk(self.linear_post_transformer(last_hidden), chunks=2, dim=-1)
             stop_logit = self.linear_stop_prediction(last_hidden)
 
             sigma = torch.exp(0.5 * log_var)
-            z_t = torch.distributions.Normal(loc=mu, scale=sigma).rsample()  # (1,1,r*mel_channels)
+            z_t = mu if use_mean else torch.distributions.Normal(mu, sigma).rsample()
 
             lsm_data = self.mlp_lsm_1(z_t)
             lsm_data = self.relu_lsm1(lsm_data)
@@ -243,6 +236,7 @@ class SpeechSynthesisModel(torch.nn.Module):
                 log["stop"].append(stop_prob.item())        # wants to stop?
                 log["change"].append((next_group - grouped[:, -1:]).abs().mean().item())  # output vs. last input
 
+            output_groups.append(next_group)
             if teacher_mels is None:
                 if stop_prob.item() > stop_threshold and step > 3:
                     break
@@ -251,7 +245,6 @@ class SpeechSynthesisModel(torch.nn.Module):
                 feed = teacher_mels[:, step*r:(step+1)*r]           # the real frames
 
             generated_mels = torch.cat([generated_mels, feed], dim=1)
-            output_groups.append(next_group)
 
         y_first_grouped = torch.cat(output_groups, dim=1)  # (1, T'_generated, r*mel_channels)
 
@@ -274,4 +267,4 @@ class SpeechSynthesisModel(torch.nn.Module):
         T_prime = y_second_grouped.size(1)
         y_second = y_second_grouped.reshape(batch, T_prime * r, mel_channels)  # (1, T'*r, 80)
 
-        return y_second
+        return y_second, attentions

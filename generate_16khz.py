@@ -17,7 +17,7 @@ hifi_gan = HIFIGAN.from_hparams(source="speechbrain/tts-hifigan-libritts-16kHz",
 
 model = speech_model.SpeechSynthesisModel()
 
-model_name = f"{HP.MODEL_SAVE_PATH}/model_018.pth"
+model_name = f"{HP.MODEL_SAVE_PATH}/model_850.pth"
 model.load_state_dict(torch.load(model_name)['model'])
 model = model.to(HP.DEVICE)
 
@@ -33,28 +33,6 @@ def text_transform(text):
     ids = ids + [eos_id]
     return torch.tensor(ids, dtype=torch.long)
 
-from contextlib import contextmanager
-
-@contextmanager
-def record_attention(transformer):
-    torch.backends.mha.set_fastpath_enabled(False)   # the shortcut would skip our code
-    store = [[] for _ in transformer.layers]
-
-    for i, layer in enumerate(transformer.layers):
-        def wrapped(*args, _orig=layer.self_attn.forward, _i=i, **kwargs):
-            kwargs["need_weights"] = True
-            out, w = _orig(*args, **kwargs)          # w: (batch, from, to), heads averaged
-            store[_i].append(w[0, -1].detach().cpu())  # only the newest position
-            return out, w
-        layer.self_attn.forward = wrapped
-
-    try:
-        yield store
-    finally:                                         # undo everything
-        for layer in transformer.layers:
-            del layer.self_attn.forward
-        torch.backends.mha.set_fastpath_enabled(True)
-
 sample_id = input("Sample id: ")
 path = f"{HP.DATA_DIR}/preprocessed/{HP.PREPROCESS_DATA_FOLDER}/{sample_id}.pt"
 data = torch.load(path, map_location="cpu")
@@ -64,7 +42,7 @@ teacher = data["mel"].transpose(1, 2).to(HP.DEVICE)   # (1, T, 80)
 runs = {"free": {}, "no_noise": {"use_mean": True}, "teacher": {"teacher_mels": teacher}}
 
 with torch.no_grad():                           # we're not training
-    pred = model.infer(text, empty_prompt)      # (1, T, 80)
+    pred, attention = model.infer(text, empty_prompt)      # (1, T, 80)
 pred = pred.squeeze(0).transpose(0, 1).cpu()    # -> (80, T)
 
 out = f"inspect/{sample_id}"
@@ -116,7 +94,7 @@ for name, m in [("real", real), ("pred", pred)]:
 for name, settings in runs.items():
     torch.manual_seed(0)                     # repeatable results
     log = defaultdict(list)
-    mel = model.infer(text, empty_prompt, log=log, **settings)
+    mel, attention = model.infer(text, empty_prompt, log=log, **settings)
 
     fig, axes = plt.subplots(4, 1, figsize=(12, 12))
     show(axes[0], mel.squeeze(0).T.cpu(), name, vmin=-5, vmax=1)
@@ -127,16 +105,22 @@ for name, settings in runs.items():
     fig.savefig(f"{out}/{name}.png")
     plt.close(fig)
 
-with record_attention(model.transformer) as store:
-    model.infer(text, empty_prompt, teacher_mels=teacher)
+with torch.no_grad():
+    teacher_output, attention = model.infer(text, empty_prompt, teacher_mels=teacher)
+
+    teacher_output = teacher_output.squeeze(0).transpose(0, 1).cpu()
+
+    save_audio(teacher_output, "teacher")
 
 n_text = text.size(1)
 tokens = [tokenizer.id_to_token(t) for t in text[0].tolist()]
 
-for i, rows in enumerate(store):                     # one picture per layer
-    to_text = torch.stack([w[:n_text] for w in rows])        # (steps, tokens)
+for i, layer_attn in enumerate(attention):                   # one picture per layer
+    w = layer_attn[0].mean(dim=0).detach().cpu()             # (n, n), batch 0, heads averaged
+    rows = w[n_text:]                                        # queries = generated mel frames
+    to_text = rows[:, :n_text]                               # (steps, tokens)
     share = to_text.sum(dim=1)                               # attention spent on text
-    uniform = [n_text / len(w) for w in rows]                # if it looked everywhere equally
+    uniform = [n_text / (n_text + s + 1) for s in range(rows.size(0))]  # if it looked everywhere equally
 
     fig, (a, b) = plt.subplots(2, 1, figsize=(12, 10))
     a.imshow(to_text.T.numpy(), origin="lower", aspect="auto")

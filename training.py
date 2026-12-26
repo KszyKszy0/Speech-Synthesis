@@ -93,7 +93,7 @@ def load_model(model_num = None):
 device = 'cuda' if HP.DEVICE == 'cuda' else 'cpu'
 
 # DATASET / DATALOADER SETUP
-dataset = speech_dataset.SpeechDataset(f'{HP.DATA_DIR}')
+dataset = speech_dataset.SpeechDataset(f'{HP.DATA_DIR}', HP.DATASET_SIZE)
 train_data, val_data = random_split(dataset, [0.95, 0.05])
 
 train_dataloader = DataLoader(train_data, HP.BATCH_SIZE, True, num_workers=HP.NUM_WORKERS, collate_fn=collate_fn)
@@ -115,7 +115,7 @@ model = speech_model.SpeechSynthesisModel(
     mel_size=HP.MEL_SIZE
 ).to(device)
 
-optimizer = torch.optim.Adam(model.parameters(), HP.LR)
+optimizer = torch.optim.AdamW(model.parameters(), HP.LR)
 
 def lr_lambda(current_step):
     if current_step < HP.WARMUP_STEPS:
@@ -191,6 +191,104 @@ def stop_loss(stop_logits, stop_target, valid_mask, pos_weight=100.0):
     mask = valid_mask.unsqueeze(-1).float()
     return (loss * mask).sum() / mask.sum()
 
+
+def diagonal_loss(attention, valid_mask):
+    """
+    attention:  [B, H, N, N]
+    valid_mask: [B, N_audio]
+    """
+
+    B, H, N, _ = attention.shape
+
+    # Align mask to attention sequence length
+    valid_mask = valid_mask[:, :N]
+
+    # Position indices
+    positions = torch.arange(N, device=attention.device)
+
+    distance = (
+        positions[:, None] - positions[None, :]
+    ).float().pow(2) / (N ** 2)
+
+    # [B, H, N]
+    per_token_loss = (
+        attention * distance[None, None, :, :]
+    ).sum(dim=-1)
+
+    # [B, 1, N]
+    query_mask = valid_mask[:, None, :].float()
+
+    loss = (
+        per_token_loss * query_mask
+    ).sum() / (query_mask.sum() * H).clamp_min(1)
+
+    return loss
+
+def calculate_batch(model, padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor):
+    # Moving inputs to devices 
+    padded_text = padded_text.to(device)
+    pad_text_mask = pad_text_mask.to(device)
+    padded_mels = padded_mels.to(device)
+    pad_mel_mask = pad_mel_mask.to(device)
+    true_lengths = mel_lengths_tensor.to(device).squeeze(1)
+
+    input_seq = padded_mels
+    target_seq = padded_mels
+
+    text_len = padded_text.shape[1]
+    max_mel_len = padded_mels.shape[1]
+
+    (y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount, attention) = model(padded_text, pad_text_mask, input_seq, pad_mel_mask)
+
+    # SLICE AUDIO PORTION IN GROUP SPACE FIRST
+    y_first_audio  = y_first[:, text_len:-1, :]
+    y_second_audio = y_second[:, :, :]
+    mu_audio       = mu[:, text_len:-1, :]
+    log_var_audio  = log_var[:, text_len:-1, :]
+    sigma_audio    = sigma[:, text_len:-1, :]
+    stop_pred_audio = stop_prediction[:, text_len:, :]  # Shape: (batch, N_g, 1)
+
+    # 2. UNGROUP ONLY AUDIO PREDICTIONS
+    if HP.REDUCE_FACTOR > 1:
+        y_first_flat  = ungroup(y_first_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+        y_second_flat = ungroup(y_second_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+        mu_flat       = ungroup(mu_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+        log_var_flat  = ungroup(log_var_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+        sigma_flat    = ungroup(sigma_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
+    else:
+        y_first_flat, y_second_flat = y_first_audio, y_second_audio
+        mu_flat, log_var_flat, sigma_flat = mu_audio, log_var_audio, sigma_audio
+
+    # There is one additional frame at the end - the frame that was generated alongside stop, we need to omit it.
+    # SLICE EXACTLY TO TARGET MEL LENGTH
+    y_first_out  = y_first_flat[:, :max_mel_len, :]
+    y_second_out = y_second_flat[:, :max_mel_len, :]
+    mu_out       = mu_flat[:, :max_mel_len, :]
+    log_var_out  = log_var_flat[:, :max_mel_len, :]
+    sigma_out    = sigma_flat[:, :max_mel_len, :]
+
+    # Stop prediction gets full slice from text_len (which is 1st audio mel) to the last one that is the 'stop' frame.
+    # 4. COMPUTE GROUP-LEVEL STOP TARGETS
+    batch_size, N_g, _ = stop_pred_audio.shape
+    # Floor((T - 1) // r)
+    stop_group_indices = torch.floor((true_lengths - 1) / HP.REDUCE_FACTOR).long()
+
+    stop_target = torch.zeros(batch_size, N_g, 1, device=device)
+    stop_target[torch.arange(batch_size, device=device), stop_group_indices, 0] = 1.0
+
+    positions = torch.arange(N_g, device=device).unsqueeze(0)
+    stop_valid_mask = positions <= stop_group_indices.unsqueeze(1)
+
+    valid_mask = ~pad_mel_mask
+
+    # Use y_first_out, y_second_out, mu_out, sigma_out, log_var_out, stop_pred_audio
+    reg_loss, l1_first, l1_second, l2_first, l2_second = regression_loss(y_first_out, y_second_out, target_seq, valid_mask)
+    kl_loss   = kl_divergence_loss(mu_out, sigma_out, log_var_out, target_seq, valid_mask)
+    flx_loss  = flux_loss(mu_out, target_seq, valid_mask)
+    stp_loss  = stop_loss(stop_pred_audio, stop_target, stop_valid_mask)
+
+    return reg_loss, l1_first, l1_second, l2_first, l2_second, kl_loss, flx_loss, stp_loss
+
 # Training
 for epoch in range(epoch_start, HP.EPOCHS):
     epoch_losses = {
@@ -203,82 +301,17 @@ for epoch in range(epoch_start, HP.EPOCHS):
         "L1_Y1": 0.0, "L2_Y1": 0.0, "L1_Y2": 0.0, "L2_Y2": 0.0
     }
 
+    beta_flux   = 0.1   # per paper A.3
+    gamma_stop  = 1.0   # per paper A.3
+    lambda_kl =   0.001   # per paper A.3, after warmup
+    
     model.train()
     for i, (padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor) in enumerate(train_dataloader):
+        
 
-        # Moving inputs to devices 
-        padded_text = padded_text.to(device)
-        pad_text_mask = pad_text_mask.to(device)
-        padded_mels = padded_mels.to(device)
-        pad_mel_mask = pad_mel_mask.to(device)
-        true_lengths = mel_lengths_tensor.to(device).squeeze(1)
+        reg_loss, l1_first, l1_second, l2_first, l2_second, kl_loss, flx_loss, stp_loss = calculate_batch(model, padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor)
 
-        input_seq = padded_mels
-        target_seq = padded_mels
-
-        text_len = padded_text.shape[1]
-        max_mel_len = padded_mels.shape[1]
-
-        with torch.autocast(
-            device_type="cuda",
-            dtype=torch.bfloat16,
-        ):
-
-            (y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount) = model(padded_text, pad_text_mask, input_seq, pad_mel_mask)
-
-            # SLICE AUDIO PORTION IN GROUP SPACE FIRST
-            y_first_audio  = y_first[:, text_len:, :]
-            y_second_audio = y_second[:, text_len:, :]
-            mu_audio       = mu[:, text_len:, :]
-            log_var_audio  = log_var[:, text_len:, :]
-            sigma_audio    = sigma[:, text_len:, :]
-            stop_pred_audio = stop_prediction[:, text_len:, :]  # Shape: (batch, N_g, 1)
-
-            # 2. UNGROUP ONLY AUDIO PREDICTIONS
-            if HP.REDUCE_FACTOR > 1:
-                y_first_flat  = ungroup(y_first_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                y_second_flat = ungroup(y_second_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                mu_flat       = ungroup(mu_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                log_var_flat  = ungroup(log_var_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                sigma_flat    = ungroup(sigma_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-            else:
-                y_first_flat, y_second_flat = y_first_audio, y_second_audio
-                mu_flat, log_var_flat, sigma_flat = mu_audio, log_var_audio, sigma_audio
-
-            # There is one additional frame at the end - the frame that was generated alongside stop, we need to omit it.
-            # SLICE EXACTLY TO TARGET MEL LENGTH
-            y_first_out  = y_first_flat[:, :max_mel_len, :]
-            y_second_out = y_second_flat[:, :max_mel_len, :]
-            mu_out       = mu_flat[:, :max_mel_len, :]
-            log_var_out  = log_var_flat[:, :max_mel_len, :]
-            sigma_out    = sigma_flat[:, :max_mel_len, :]
-
-            # Stop prediction gets full slice from text_len (which is 1st audio mel) to the last one that is the 'stop' frame.
-            # 4. COMPUTE GROUP-LEVEL STOP TARGETS
-            batch_size, N_g, _ = stop_pred_audio.shape
-            # Ceil((T + 1) / r) - 1
-            stop_group_indices = torch.ceil((true_lengths + 1) / HP.REDUCE_FACTOR).long() - 1
-            stop_group_indices = torch.clamp(stop_group_indices, max=N_g - 1)
-
-            stop_target = torch.zeros(batch_size, N_g, 1, device=device)
-            stop_target[torch.arange(batch_size, device=device), stop_group_indices, 0] = 1.0
-
-            positions = torch.arange(N_g, device=device).unsqueeze(0)
-            stop_valid_mask = positions <= stop_group_indices.unsqueeze(1)
-
-            valid_mask = ~pad_mel_mask
-
-            # Use y_first_out, y_second_out, mu_out, sigma_out, log_var_out, stop_pred_audio
-            reg_loss, l1_first, l1_second, l2_first, l2_second = regression_loss(y_first_out, y_second_out, target_seq, valid_mask)
-            kl_loss   = kl_divergence_loss(mu_out, sigma_out, log_var_out, target_seq, valid_mask)
-            flx_loss  = flux_loss(mu_out, target_seq, valid_mask)
-            stp_loss  = stop_loss(stop_pred_audio, stop_target, stop_valid_mask)
-
-            lambda_kl   = 0.1   # per paper A.3, after warmup
-            beta_flux   = 0.5   # per paper A.3
-            gamma_stop  = 1.0   # per paper A.3
-
-            total_loss = reg_loss + lambda_kl * kl_loss + beta_flux * flx_loss + gamma_stop * stp_loss
+        total_loss = reg_loss + lambda_kl * kl_loss + beta_flux * flx_loss + gamma_stop * stp_loss
 
         optimizer.zero_grad(set_to_none=True)
         total_loss.backward()
@@ -287,7 +320,7 @@ for epoch in range(epoch_start, HP.EPOCHS):
         scheduler.step()
         global_step += 1
 
-        batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss, "L1_Y1": l1_first, "L2_Y1": l1_second, "L1_Y2": l2_first, "L2_Y2": l2_second}
+        batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss, "L1_Y1": l1_first, "L2_Y1": l2_first, "L1_Y2": l1_second, "L2_Y2": l2_second}
         for name, value in batch_losses.items():
             epoch_losses[name] += value.item()
 
@@ -297,96 +330,28 @@ for epoch in range(epoch_start, HP.EPOCHS):
     for name, value in epoch_losses.items():
         writer.add_scalar(f"Loss/{name}", value / len(train_dataloader), epoch)
 
-    torch.save({
-        "model": model.state_dict(),
-        "epoch": epoch,
-        "epoch_loss": epoch_losses["Total"] / len(train_dataloader),
-        "optimizer": optimizer.state_dict(),
-        'global_step': global_step,
-        'scheduler': scheduler.state_dict(),
-    }, f'{HP.MODEL_SAVE_PATH}/model_{epoch:03d}.pth')
+    if epoch % 10 == 0:
+        torch.save({
+            "model": model.state_dict(),
+            "epoch": epoch,
+            "epoch_loss": epoch_losses["Total"] / len(train_dataloader),
+            "optimizer": optimizer.state_dict(),
+            'global_step': global_step,
+            'scheduler': scheduler.state_dict(),
+        }, f'{HP.MODEL_SAVE_PATH}/model_{epoch:03d}.pth')
 
 
     model.eval()
     with torch.no_grad():
         for i, (padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor) in enumerate(val_dataloader):
-            # Moving inputs to devices 
-            padded_text = padded_text.to(device)
-            pad_text_mask = pad_text_mask.to(device)
-            padded_mels = padded_mels.to(device)
-            pad_mel_mask = pad_mel_mask.to(device)
-            true_lengths = mel_lengths_tensor.to(device).squeeze(1)
 
-            input_seq = padded_mels
-            target_seq = padded_mels
+            reg_loss, l1_first, l1_second, l2_first, l2_second, kl_loss, flx_loss, stp_loss = calculate_batch(model, padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor)
 
-            text_len = padded_text.shape[1]
-            max_mel_len = padded_mels.shape[1]
+            total_loss = reg_loss + lambda_kl * kl_loss + beta_flux * flx_loss + gamma_stop * stp_loss
 
-            with torch.autocast(
-                device_type="cuda",
-                dtype=torch.bfloat16,
-            ):
-
-                (y_first, y_second, stop_prediction, mu, log_var, sigma, pad_amount) = model(padded_text, pad_text_mask, input_seq, pad_mel_mask)
-
-                # SLICE AUDIO PORTION IN GROUP SPACE FIRST
-                y_first_audio  = y_first[:, text_len:, :]
-                y_second_audio = y_second[:, text_len:, :]
-                mu_audio       = mu[:, text_len:, :]
-                log_var_audio  = log_var[:, text_len:, :]
-                sigma_audio    = sigma[:, text_len:, :]
-                stop_pred_audio = stop_prediction[:, text_len:, :]  # Shape: (batch, N_g, 1)
-
-                # 2. UNGROUP ONLY AUDIO PREDICTIONS
-                if HP.REDUCE_FACTOR > 1:
-                    y_first_flat  = ungroup(y_first_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                    y_second_flat = ungroup(y_second_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                    mu_flat       = ungroup(mu_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                    log_var_flat  = ungroup(log_var_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                    sigma_flat    = ungroup(sigma_audio, HP.REDUCE_FACTOR, HP.MEL_SIZE)
-                else:
-                    y_first_flat, y_second_flat = y_first_audio, y_second_audio
-                    mu_flat, log_var_flat, sigma_flat = mu_audio, log_var_audio, sigma_audio
-
-                # There is one additional frame at the end - the frame that was generated alongside stop, we need to omit it.
-                # SLICE EXACTLY TO TARGET MEL LENGTH
-                y_first_out  = y_first_flat[:, :max_mel_len, :]
-                y_second_out = y_second_flat[:, :max_mel_len, :]
-                mu_out       = mu_flat[:, :max_mel_len, :]
-                log_var_out  = log_var_flat[:, :max_mel_len, :]
-                sigma_out    = sigma_flat[:, :max_mel_len, :]
-
-                # Stop prediction gets full slice from text_len (which is 1st audio mel) to the last one that is the 'stop' frame.
-                # 4. COMPUTE GROUP-LEVEL STOP TARGETS
-                batch_size, N_g, _ = stop_pred_audio.shape
-                # Ceil((T + 1) / r) - 1
-                stop_group_indices = torch.ceil((true_lengths + 1) / HP.REDUCE_FACTOR).long() - 1
-                stop_group_indices = torch.clamp(stop_group_indices, max=N_g - 1)
-
-                stop_target = torch.zeros(batch_size, N_g, 1, device=device)
-                stop_target[torch.arange(batch_size, device=device), stop_group_indices, 0] = 1.0
-
-                positions = torch.arange(N_g, device=device).unsqueeze(0)
-                stop_valid_mask = positions <= stop_group_indices.unsqueeze(1)
-
-                valid_mask = ~pad_mel_mask
-
-                # Use y_first_out, y_second_out, mu_out, sigma_out, log_var_out, stop_pred_audio
-                reg_loss, l1_first, l1_second, l2_first, l2_second = regression_loss(y_first_out, y_second_out, target_seq, valid_mask)
-                kl_loss   = kl_divergence_loss(mu_out, sigma_out, log_var_out, target_seq, valid_mask)
-                flx_loss  = flux_loss(mu_out, target_seq, valid_mask)
-                stp_loss  = stop_loss(stop_pred_audio, stop_target, stop_valid_mask)
-
-                lambda_kl   = 0.1   # per paper A.3, after warmup
-                beta_flux   = 0.5   # per paper A.3
-                gamma_stop  = 1.0   # per paper A.3
-
-                total_loss = reg_loss + lambda_kl * kl_loss + beta_flux * flx_loss + gamma_stop * stp_loss
-
-                batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss, "L1_Y1": l1_first, "L2_Y1": l1_second, "L1_Y2": l2_first, "L2_Y2": l2_second}
-                for name, value in batch_losses.items():
-                    val_losses[name] += value.item()
+            batch_losses = {"Total": total_loss, "Regression": reg_loss, "KL": kl_loss, "Flux": flx_loss, "Stop": stp_loss, "L1_Y1": l1_first, "L2_Y1": l2_first, "L1_Y2": l1_second, "L2_Y2": l2_second}
+            for name, value in batch_losses.items():
+                val_losses[name] += value.item()
         
             print(f'Epoch: {epoch} [VAL], Batch: {i + 1}/{len(val_dataloader)}, Step: {global_step}, Loss: {total_loss}')
         
