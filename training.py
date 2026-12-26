@@ -191,39 +191,6 @@ def stop_loss(stop_logits, stop_target, valid_mask, pos_weight=100.0):
     mask = valid_mask.unsqueeze(-1).float()
     return (loss * mask).sum() / mask.sum()
 
-
-def diagonal_loss(attention, valid_mask):
-    """
-    attention:  [B, H, N, N]
-    valid_mask: [B, N_audio]
-    """
-
-    B, H, N, _ = attention.shape
-
-    # Align mask to attention sequence length
-    valid_mask = valid_mask[:, :N]
-
-    # Position indices
-    positions = torch.arange(N, device=attention.device)
-
-    distance = (
-        positions[:, None] - positions[None, :]
-    ).float().pow(2) / (N ** 2)
-
-    # [B, H, N]
-    per_token_loss = (
-        attention * distance[None, None, :, :]
-    ).sum(dim=-1)
-
-    # [B, 1, N]
-    query_mask = valid_mask[:, None, :].float()
-
-    loss = (
-        per_token_loss * query_mask
-    ).sum() / (query_mask.sum() * H).clamp_min(1)
-
-    return loss
-
 def calculate_batch(model, padded_text, pad_text_mask, padded_mels, pad_mel_mask, mel_lengths_tensor):
     # Moving inputs to devices 
     padded_text = padded_text.to(device)
