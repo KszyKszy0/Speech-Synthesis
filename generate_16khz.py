@@ -11,13 +11,16 @@ import matplotlib.pyplot as plt
 import matplotlib
 import librosa
 from collections import defaultdict
+import helper_functions as HF
 
 matplotlib.use('TkAgg')
 hifi_gan = HIFIGAN.from_hparams(source="speechbrain/tts-hifigan-libritts-16kHz", savedir="pretrained_models/tts-hifigan-libritts-16kHz")
 
 model = speech_model.SpeechSynthesisModel()
 
-model_name = f"{HP.MODEL_SAVE_PATH}/model_850.pth"
+latest_filename, latest_number = HF.get_latest_model_filename()
+
+model_name = f"{HP.MODEL_SAVE_PATH}/{latest_filename}"
 model.load_state_dict(torch.load(model_name)['model'])
 model = model.to(HP.DEVICE)
 
@@ -45,7 +48,7 @@ with torch.no_grad():                           # we're not training
     pred, attention = model.infer(text, empty_prompt)      # (1, T, 80)
 pred = pred.squeeze(0).transpose(0, 1).cpu()    # -> (80, T)
 
-out = f"inspect/{sample_id}"
+out = f"inspect/{sample_id}_{latest_number}"
 os.makedirs(out, exist_ok=True)
 
 def save_audio(mel, name):

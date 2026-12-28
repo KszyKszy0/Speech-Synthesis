@@ -1,6 +1,6 @@
 import torch
 import numpy as np
-import warnings
+import helper_functions as HF
 
 SEED = 42
 np.random.seed(SEED)
@@ -58,8 +58,7 @@ def ungroup(x, r, mel_channels):
     batch, seq_len, _ = x.shape
     return x.reshape(batch, seq_len * r, mel_channels)
 
-def get_model_number(file):
-    return file[-7:-4]
+
 
 def load_model(model_num = None):
     global epoch_start
@@ -67,15 +66,10 @@ def load_model(model_num = None):
     global global_step
     global scheduler
 
-    files_list = os.listdir(HP.MODEL_SAVE_PATH)
-    if len(files_list) == 0:
-        warnings.warn("No saved models found, starting training proccess from scratch.", UserWarning)
-        return
-        
-    files_list.sort(key=get_model_number, reverse=True)
+    latest_filename, latest_number = HF.get_latest_model_filename()
 
     if model_num is None:
-        checkpoint_path = f'{HP.MODEL_SAVE_PATH}/{files_list[0]}'
+        checkpoint_path = f'{HP.MODEL_SAVE_PATH}/{latest_filename}'
     else:
         checkpoint_path = f'{HP.MODEL_SAVE_PATH}/model_{model_num}.pth'
 
@@ -305,7 +299,7 @@ for epoch in range(epoch_start, HP.EPOCHS):
             "optimizer": optimizer.state_dict(),
             'global_step': global_step,
             'scheduler': scheduler.state_dict(),
-        }, f'{HP.MODEL_SAVE_PATH}/model_{epoch:03d}.pth')
+        }, f'{HP.MODEL_SAVE_PATH}/model_{epoch:04d}.pth')
 
 
     model.eval()
